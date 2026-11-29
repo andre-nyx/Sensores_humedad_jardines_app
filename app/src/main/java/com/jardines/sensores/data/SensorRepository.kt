@@ -8,6 +8,7 @@ import com.jardines.sensores.model.SensorAlert
 import com.jardines.sensores.model.SoilType
 import com.jardines.sensores.model.WeatherForecast
 import com.jardines.sensores.model.Zone
+import com.jardines.sensores.utils.ArduinoBluetooth
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,22 +20,26 @@ import java.util.UUID
 
 class SensorRepository {
 
+    companion object {
+        const val ARDUINO_SENSOR_ID = "arduino-uno-r4"
+    }
+
     private val _sensors = MutableStateFlow<List<GardenSensor>>(
         getInitialSensors().let { lista ->
-            if (lista.any { it.name.equals("Arduino UNO R4", ignoreCase = true) }) {
+            if (lista.any { it.id == ARDUINO_SENSOR_ID || it.name.equals("Arduino UNO R4", ignoreCase = true) }) {
                 lista
             } else {
                 lista + lista.first().copy(
-                    id = "arduino-uno-r4",
+                    id = ARDUINO_SENSOR_ID,
                     name = "Arduino UNO R4",
                     moisturePercentage = 0,
                     temperatureCelsius = 0.0,
                     ambientHumidityPercentage = 0,
                     sunlightLux = 0,
-                    batteryPercentage = 0,
+                    batteryPercentage = 100,
                     isAutoIrrigationEnabled = false,
                     isIrrigatingNow = false,
-                    lastUpdated = "Sin lectura",
+                    lastUpdated = "Esperando BLE...",
                     connectionType = ConnectionType.BLUETOOTH,
                     historicalMoisture = emptyList()
                 )
@@ -56,25 +61,111 @@ class SensorRepository {
     )
     val weatherForecast: StateFlow<WeatherForecast> = _weatherForecast.asStateFlow()
 
-    fun toggleIrrigation(sensorId: String) {
-        val selected = _sensors.value.firstOrNull { it.id == sensorId } ?: return
+    /**
+     * Paso 3: Actualiza en tiempo real la humedad recibida desde el microcontrolador físico.
+     */
+    fun updateRealArduinoHumidity(realHumidity: Int) {
+        val clamped = realHumidity.coerceIn(0, 100)
+        _sensors.update { list ->
+            list.map { sensor ->
+                if (sensor.id == ARDUINO_SENSOR_ID) {
+                    if (clamped < sensor.minMoistureThreshold &&
+                        sensor.moisturePercentage >= sensor.minMoistureThreshold
+                    ) {
+                        addAlert(
+                            sensorId = sensor.id,
+                            sensorName = sensor.name,
+                            message = "¡Alerta Real! Humedad en '${sensor.name}' bajó a $clamped% (Mínimo: ${sensor.minMoistureThreshold}%).",
+                            severity = AlertSeverity.WARNING
+                        )
+                    }
 
-        if (selected.name.equals("Arduino UNO R4", ignoreCase = true)) {
+                    val currentHistory = sensor.historicalMoisture.toMutableList()
+                    if (currentHistory.size >= 8) {
+                        currentHistory.removeAt(0)
+                    }
+                    currentHistory.add(HistoricalPoint(getCurrentTimeString(), clamped))
+
+                    sensor.copy(
+                        moisturePercentage = clamped,
+                        lastUpdated = getCurrentTimeString(),
+                        historicalMoisture = currentHistory
+                    )
+                } else {
+                    sensor
+                }
+            }
+        }
+    }
+
+    /**
+     * Paso 4: Plan de contingencia operativa. Si cae la comunicación con Arduino,
+     * detiene el estado visual del actuador y registra alerta de seguridad.
+     */
+    fun stopArduinoIrrigationByContingency() {
+        _sensors.update { list ->
+            list.map { sensor ->
+                if (sensor.id == ARDUINO_SENSOR_ID && sensor.isIrrigatingNow) {
+                    addAlert(
+                        sensorId = sensor.id,
+                        sensorName = sensor.name,
+                        message = "Contingencia: Se perdió conexión con ${sensor.name}. Riego detenido por seguridad.",
+                        severity = AlertSeverity.CRITICAL
+                    )
+                    sensor.copy(
+                        isIrrigatingNow = false,
+                        lastUpdated = "Desconectado"
+                    )
+                } else {
+                    sensor
+                }
+            }
+        }
+    }
+
+    /**
+     * Paso 4: Control remoto de actuadores con confirmación de recepción desde Arduino.
+     */
+    fun toggleIrrigation(sensorId: String, onResult: ((Boolean) -> Unit)? = null) {
+        val selected = _sensors.value.firstOrNull { it.id == sensorId } ?: run {
+            onResult?.invoke(false)
+            return
+        }
+
+        if (selected.id == ARDUINO_SENSOR_ID || selected.name.equals("Arduino UNO R4", ignoreCase = true)) {
             val enabled = !selected.isIrrigatingNow
 
-            com.jardines.sensores.utils.ArduinoBluetooth.sendCommand(enabled) { success ->
+            ArduinoBluetooth.sendCommand(enabled) { success ->
                 if (success) {
                     _sensors.update { list ->
                         list.map { sensor ->
-                            if (sensor.id == sensorId)
-                                sensor.copy(isIrrigatingNow = enabled)
-                            else sensor
+                            if (sensor.id == sensorId) {
+                                addAlert(
+                                    sensorId = sensor.id,
+                                    sensorName = sensor.name,
+                                    message = if (enabled) {
+                                        "Actuador encendido en ${sensor.name}."
+                                    } else {
+                                        "Actuador apagado en ${sensor.name}."
+                                    },
+                                    severity = AlertSeverity.INFO
+                                )
+                                sensor.copy(
+                                    isIrrigatingNow = enabled,
+                                    lastUpdated = getCurrentTimeString()
+                                )
+                            } else {
+                                sensor
+                            }
                         }
                     }
                 }
+                onResult?.invoke(success)
             }
             return
         }
+
+        // Resto de sensores simulados
         _sensors.update { list ->
             list.map { sensor ->
                 if (sensor.id == sensorId) {
@@ -104,6 +195,7 @@ class SensorRepository {
                 }
             }
         }
+        onResult?.invoke(true)
     }
 
     fun toggleAutoIrrigation(sensorId: String, enabled: Boolean) {
@@ -181,11 +273,14 @@ class SensorRepository {
     fun simulateSensorReadingUpdate() {
         _sensors.update { list ->
             list.map { sensor ->
-                // Simulate minor fluctuation or moisture drop/increase
+                // No sobrescribir con datos falsos el sensor físico de Arduino
+                if (sensor.id == ARDUINO_SENSOR_ID) {
+                    return@map sensor
+                }
+
                 val delta = if (sensor.isIrrigatingNow) +5 else (-3..2).random()
                 val newMoisture = (sensor.moisturePercentage + delta).coerceIn(5, 100)
-                
-                // Check if low moisture warning should be emitted
+
                 if (newMoisture < sensor.minMoistureThreshold && sensor.moisturePercentage >= sensor.minMoistureThreshold) {
                     addAlert(
                         sensorId = sensor.id,
