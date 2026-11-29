@@ -19,7 +19,28 @@ import java.util.UUID
 
 class SensorRepository {
 
-    private val _sensors = MutableStateFlow<List<GardenSensor>>(getInitialSensors())
+    private val _sensors = MutableStateFlow<List<GardenSensor>>(
+        getInitialSensors().let { lista ->
+            if (lista.any { it.name.equals("Arduino UNO R4", ignoreCase = true) }) {
+                lista
+            } else {
+                lista + lista.first().copy(
+                    id = "arduino-uno-r4",
+                    name = "Arduino UNO R4",
+                    moisturePercentage = 0,
+                    temperatureCelsius = 0.0,
+                    ambientHumidityPercentage = 0,
+                    sunlightLux = 0,
+                    batteryPercentage = 0,
+                    isAutoIrrigationEnabled = false,
+                    isIrrigatingNow = false,
+                    lastUpdated = "Sin lectura",
+                    connectionType = ConnectionType.BLUETOOTH,
+                    historicalMoisture = emptyList()
+                )
+            }
+        }
+    )
     val sensors: StateFlow<List<GardenSensor>> = _sensors.asStateFlow()
 
     private val _alerts = MutableStateFlow<List<SensorAlert>>(getInitialAlerts())
@@ -36,6 +57,24 @@ class SensorRepository {
     val weatherForecast: StateFlow<WeatherForecast> = _weatherForecast.asStateFlow()
 
     fun toggleIrrigation(sensorId: String) {
+        val selected = _sensors.value.firstOrNull { it.id == sensorId } ?: return
+
+        if (selected.name.equals("Arduino UNO R4", ignoreCase = true)) {
+            val enabled = !selected.isIrrigatingNow
+
+            com.jardines.sensores.utils.ArduinoBluetooth.sendCommand(enabled) { success ->
+                if (success) {
+                    _sensors.update { list ->
+                        list.map { sensor ->
+                            if (sensor.id == sensorId)
+                                sensor.copy(isIrrigatingNow = enabled)
+                            else sensor
+                        }
+                    }
+                }
+            }
+            return
+        }
         _sensors.update { list ->
             list.map { sensor ->
                 if (sensor.id == sensorId) {

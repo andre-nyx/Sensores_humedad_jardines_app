@@ -64,7 +64,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.jardines.sensores.utils.ArduinoBluetooth.initialize(this)
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            val permisos = arrayOf(
+                android.Manifest.permission.BLUETOOTH_CONNECT,
+                android.Manifest.permission.BLUETOOTH_SCAN
+            ).filter {
+                checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            }
 
+            if (permisos.isNotEmpty()) {
+                requestPermissions(permisos.toTypedArray(), 101)
+            }
+        }
         // Registrar el canal de notificaciones
         NotificationHelper.createNotificationChannel(this)
 
