@@ -1,0 +1,25 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId}/{collection}/{documentId} {
+      function isOwner() {
+        return request.auth != null && request.auth.uid == userId;
+      }
+
+      allow read: if isOwner()
+        && collection in ["moisture_readings", "sensor_alerts"];
+
+      allow create, update: if isOwner()
+        && (
+          (collection == "moisture_readings"
+            && request.resource.data.moisturePercentage is int
+            && request.resource.data.moisturePercentage >= 0
+            && request.resource.data.moisturePercentage <= 100
+            && request.resource.data.source == "REAL")
+          || collection == "sensor_alerts"
+        );
+
+      allow delete: if false;
+    }
+  }
+}

@@ -1,5 +1,16 @@
 package com.jardines.sensores.data
 
+import android.content.Context
+import com.google.firebase.auth.FirebaseAuth
+import com.jardines.sensores.data.local.GardenDatabase
+import com.jardines.sensores.data.local.MoistureReadingEntity
+import com.jardines.sensores.data.local.SensorAlertEntity
+import com.jardines.sensores.sync.SyncScheduler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
 import com.jardines.sensores.model.AlertSeverity
 import com.jardines.sensores.model.ConnectionType
 import com.jardines.sensores.model.GardenSensor
@@ -8,6 +19,7 @@ import com.jardines.sensores.model.SensorAlert
 import com.jardines.sensores.model.SoilType
 import com.jardines.sensores.model.WeatherForecast
 import com.jardines.sensores.model.Zone
+import com.jardines.sensores.utils.ArduinoBluetooth
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,9 +29,102 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-class SensorRepository {
+class SensorRepository(context: Context) {
 
-    private val _sensors = MutableStateFlow<List<GardenSensor>>(getInitialSensors())
+    private val appContext = context.applicationContext
+    private val dao = GardenDatabase.getInstance(appContext).localDao()
+    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+
+    private fun restoreLocalData() {
+        repositoryScope.launch {
+            val currentSensors = _sensors.value
+
+            val restoredSensors = currentSensors.map { sensor ->
+                val savedReadings = dao
+                    .getReadingsForSensor(sensor.id, 8)
+                    .reversed()
+
+                if (savedReadings.isNotEmpty()) {
+                    val latestReading = savedReadings.last()
+
+                    sensor.copy(
+                        moisturePercentage = latestReading.moisturePercentage,
+                        lastUpdated = SimpleDateFormat(
+                            "HH:mm",
+                            Locale.getDefault()
+                        ).format(Date(latestReading.capturedAt)),
+                        historicalMoisture = savedReadings.map { reading ->
+                            HistoricalPoint(
+                                SimpleDateFormat(
+                                    "HH:mm",
+                                    Locale.getDefault()
+                                ).format(Date(reading.capturedAt)),
+                                reading.moisturePercentage
+                            )
+                        },
+                        dataSource = if (latestReading.source == "REAL") {
+                            "REAL"
+                        } else {
+                            "SIMULATED"
+                        }
+                    )
+                } else {
+                    sensor
+                }
+            }
+
+            _sensors.value = restoredSensors
+
+            val savedAlerts = dao.getRecentAlerts(100)
+
+            if (savedAlerts.isNotEmpty()) {
+                _alerts.value = savedAlerts.map { item ->
+                    SensorAlert(
+                        item.id,
+                        item.sensorId,
+                        item.sensorName,
+                        item.message,
+                        item.timestamp,
+                        runCatching {
+                            AlertSeverity.valueOf(item.severity)
+                        }.getOrDefault(AlertSeverity.INFO),
+                        item.isRead
+                    )
+                }
+            }
+        }
+    }
+
+
+
+    companion object {
+        const val ARDUINO_SENSOR_ID = "arduino-uno-r4"
+    }
+
+    private val _sensors = MutableStateFlow<List<GardenSensor>>(
+        getInitialSensors().let { lista ->
+            if (lista.any { it.id == ARDUINO_SENSOR_ID || it.name.equals("Arduino UNO R4", ignoreCase = true) }) {
+                lista
+            } else {
+                lista + lista.first().copy(
+                    id = ARDUINO_SENSOR_ID,
+                    name = "Arduino UNO R4",
+                    moisturePercentage = 0,
+                    temperatureCelsius = 0.0,
+                    ambientHumidityPercentage = 0,
+                    sunlightLux = 0,
+                    batteryPercentage = 100,
+                    isAutoIrrigationEnabled = false,
+                    isIrrigatingNow = false,
+                    lastUpdated = "Esperando BLE...",
+                    connectionType = ConnectionType.BLUETOOTH,
+                    historicalMoisture = emptyList(),
+                    dataSource = "WAITING"
+                )
+            }
+        }
+    )
     val sensors: StateFlow<List<GardenSensor>> = _sensors.asStateFlow()
 
     private val _alerts = MutableStateFlow<List<SensorAlert>>(getInitialAlerts())
@@ -35,26 +140,156 @@ class SensorRepository {
     )
     val weatherForecast: StateFlow<WeatherForecast> = _weatherForecast.asStateFlow()
 
-    fun toggleIrrigation(sensorId: String) {
+    init { restoreLocalData() }
+
+    /**
+     * Paso 3: Actualiza en tiempo real la humedad recibida desde el microcontrolador físico.
+     */
+    fun updateRealArduinoHumidity(realHumidity: Int) {
+        if (realHumidity !in 0..100) return
+        val clamped = realHumidity
+        val capturedAt = System.currentTimeMillis()
+        repositoryScope.launch {
+            dao.insertReading(MoistureReadingEntity(
+                sensorId = ARDUINO_SENSOR_ID,
+                moisturePercentage = clamped,
+                capturedAt = capturedAt,
+                source = "REAL",
+                ownerUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty(),
+                syncPending = !FirebaseAuth.getInstance().currentUser?.uid.isNullOrBlank()
+            ))
+            SyncScheduler.enqueue(appContext)
+        }
         _sensors.update { list ->
             list.map { sensor ->
-                if (sensor.id == sensorId) {
-                    val newIrrigatingState = !sensor.isIrrigatingNow
-                    val updatedMoisture = if (newIrrigatingState) {
-                        (sensor.moisturePercentage + 15).coerceAtMost(100)
-                    } else {
-                        sensor.moisturePercentage
-                    }
-
-                    if (newIrrigatingState) {
+                if (sensor.id == ARDUINO_SENSOR_ID) {
+                    if (clamped < sensor.minMoistureThreshold &&
+                        sensor.moisturePercentage >= sensor.minMoistureThreshold
+                    ) {
                         addAlert(
                             sensorId = sensor.id,
                             sensorName = sensor.name,
-                            message = "Riego manual iniciado para ${sensor.name}.",
-                            severity = AlertSeverity.INFO
+                            message = "¡Alerta Real! Humedad en '${sensor.name}' bajó a $clamped% (Mínimo: ${sensor.minMoistureThreshold}%).",
+                            severity = AlertSeverity.WARNING
                         )
                     }
 
+                    val currentHistory = sensor.historicalMoisture.toMutableList()
+                    if (currentHistory.size >= 8) {
+                        currentHistory.removeAt(0)
+                    }
+                    currentHistory.add(HistoricalPoint(getCurrentTimeString(), clamped))
+
+                    sensor.copy(
+                        moisturePercentage = clamped,
+                        lastUpdated = getCurrentTimeString(),
+                        historicalMoisture = currentHistory,
+                        dataSource = "REAL"
+                    )
+                } else {
+                    sensor
+                }
+            }
+        }
+    }
+
+    /**
+     * Paso 4: Plan de contingencia operativa. Si cae la comunicación con Arduino,
+     * detiene el estado visual del actuador y registra alerta de seguridad.
+     */
+    fun stopArduinoIrrigationByContingency() {
+        _sensors.update { list ->
+            list.map { sensor ->
+                if (sensor.id == ARDUINO_SENSOR_ID && sensor.isIrrigatingNow) {
+                    addAlert(
+                        sensorId = sensor.id,
+                        sensorName = sensor.name,
+                        message = "Contingencia: Se perdió conexión con ${sensor.name}. Riego detenido por seguridad.",
+                        severity = AlertSeverity.CRITICAL
+                    )
+                    sensor.copy(
+                        isIrrigatingNow = false,
+                        lastUpdated = "Desconectado"
+                    )
+                } else {
+                    sensor
+                }
+            }
+        }
+    }
+
+    /**
+     * Paso 4: Control remoto de actuadores con confirmación de recepción desde Arduino.
+     */
+
+    fun toggleIrrigation(
+        sensorId: String,
+        onResult: ((Boolean) -> Unit)? = null
+    ) {
+        val selected = _sensors.value.firstOrNull { it.id == sensorId } ?: run {
+            onResult?.invoke(false)
+            return
+        }
+
+        // Control del Arduino: se mantiene sin cambios.
+        if (selected.id == ARDUINO_SENSOR_ID ||
+            selected.name.equals("Arduino UNO R4", ignoreCase = true)
+        ) {
+            val enabled = !selected.isIrrigatingNow
+
+            ArduinoBluetooth.sendCommand(enabled) { success ->
+                if (success) {
+                    _sensors.update { list ->
+                        list.map { sensor ->
+                            if (sensor.id == sensorId) {
+                                addAlert(
+                                    sensorId = sensor.id,
+                                    sensorName = sensor.name,
+                                    message = if (enabled) {
+                                        "Actuador encendido en ${sensor.name}."
+                                    } else {
+                                        "Actuador apagado en ${sensor.name}."
+                                    },
+                                    severity = AlertSeverity.INFO
+                                )
+
+                                sensor.copy(
+                                    isIrrigatingNow = enabled,
+                                    lastUpdated = getCurrentTimeString()
+                                )
+                            } else {
+                                sensor
+                            }
+                        }
+                    }
+                }
+
+                onResult?.invoke(success)
+            }
+            return
+        }
+
+        // Resto de sensores simulados.
+        val newIrrigatingState = !selected.isIrrigatingNow
+
+        val updatedMoisture = if (newIrrigatingState) {
+            (selected.moisturePercentage + 15).coerceAtMost(100)
+        } else {
+            selected.moisturePercentage
+        }
+
+        if (newIrrigatingState) {
+            addAlert(
+                sensorId = selected.id,
+                sensorName = selected.name,
+                message = "Riego manual iniciado para ${selected.name}.",
+                severity = AlertSeverity.INFO
+            )
+        }
+
+        _sensors.update { list ->
+            list.map { sensor ->
+                if (sensor.id == sensorId) {
                     sensor.copy(
                         isIrrigatingNow = newIrrigatingState,
                         moisturePercentage = updatedMoisture,
@@ -65,6 +300,22 @@ class SensorRepository {
                 }
             }
         }
+
+        // NUEVO: guardar el porcentaje actualizado en Room.
+        repositoryScope.launch {
+            dao.insertReading(
+                MoistureReadingEntity(
+                    sensorId = selected.id,
+                    moisturePercentage = updatedMoisture,
+                    capturedAt = System.currentTimeMillis(),
+                    source = "SIMULATED",
+                    ownerUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty(),
+                    syncPending = false
+                )
+            )
+        }
+
+        onResult?.invoke(true)
     }
 
     fun toggleAutoIrrigation(sensorId: String, enabled: Boolean) {
@@ -142,11 +393,24 @@ class SensorRepository {
     fun simulateSensorReadingUpdate() {
         _sensors.update { list ->
             list.map { sensor ->
-                // Simulate minor fluctuation or moisture drop/increase
+                // No sobrescribir con datos falsos el sensor físico de Arduino
+                if (sensor.id == ARDUINO_SENSOR_ID) {
+                    return@map sensor
+                }
+
                 val delta = if (sensor.isIrrigatingNow) +5 else (-3..2).random()
                 val newMoisture = (sensor.moisturePercentage + delta).coerceIn(5, 100)
-                
-                // Check if low moisture warning should be emitted
+                repositoryScope.launch {
+                    dao.insertReading(MoistureReadingEntity(
+                        sensorId = sensor.id,
+                        moisturePercentage = newMoisture,
+                        capturedAt = System.currentTimeMillis(),
+                        source = "SIMULATED",
+                        ownerUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty(),
+                        syncPending = false
+                    ))
+                }
+
                 if (newMoisture < sensor.minMoistureThreshold && sensor.moisturePercentage >= sensor.minMoistureThreshold) {
                     addAlert(
                         sensorId = sensor.id,
@@ -172,6 +436,10 @@ class SensorRepository {
     }
 
     fun markAlertAsRead(alertId: String) {
+        repositoryScope.launch {
+            dao.markAlertRead(alertId)
+            SyncScheduler.enqueue(appContext)
+        }
         _alerts.update { list ->
             list.map { alert ->
                 if (alert.id == alertId) alert.copy(isRead = true) else alert
@@ -181,6 +449,7 @@ class SensorRepository {
 
     fun clearAllAlerts() {
         _alerts.value = emptyList()
+        repositoryScope.launch { dao.clearAlerts() }
     }
 
     private fun addAlert(sensorId: String, sensorName: String, message: String, severity: AlertSeverity) {
@@ -194,6 +463,23 @@ class SensorRepository {
             isRead = false
         )
         _alerts.update { listOf(newAlert) + it }
+        repositoryScope.launch {
+            dao.insertAlert(SensorAlertEntity(
+                id = newAlert.id,
+                sensorId = newAlert.sensorId,
+                sensorName = newAlert.sensorName,
+                message = newAlert.message,
+                timestamp = newAlert.timestamp,
+                timestampMillis = System.currentTimeMillis(),
+                severity = newAlert.severity.name,
+                isRead = newAlert.isRead,
+                ownerUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty(),
+                syncPending = !FirebaseAuth.getInstance().currentUser?.uid.isNullOrBlank()
+            ))
+            if (!FirebaseAuth.getInstance().currentUser?.uid.isNullOrBlank()) {
+                SyncScheduler.enqueue(appContext)
+            }
+        }
     }
 
     private fun getCurrentTimeString(): String {

@@ -1,7 +1,8 @@
 package com.jardines.sensores.viewmodel
 
 import android.content.Context
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
+import android.app.Application
 import androidx.lifecycle.viewModelScope
 import com.jardines.sensores.data.SensorRepository
 import com.jardines.sensores.model.ConnectionType
@@ -11,14 +12,16 @@ import com.jardines.sensores.model.SensorAlert
 import com.jardines.sensores.model.SoilType
 import com.jardines.sensores.model.WeatherForecast
 import com.jardines.sensores.model.Zone
+import com.jardines.sensores.utils.ArduinoBluetooth
+import com.jardines.sensores.utils.BleConnectionState
 import com.jardines.sensores.utils.NotificationHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.launch
 
 enum class FilterStatus {
@@ -37,13 +40,19 @@ data class UiSummaryState(
     val unreadAlertsCount: Int = 0
 )
 
-class SensorViewModel(
-    private val repository: SensorRepository = SensorRepository()
-) : ViewModel() {
+class SensorViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository = SensorRepository(application)
 
     val sensors: StateFlow<List<GardenSensor>> = repository.sensors
     val alerts: StateFlow<List<SensorAlert>> = repository.alerts
     val weatherForecast: StateFlow<WeatherForecast> = repository.weatherForecast
+
+    val bleConnectionState: StateFlow<BleConnectionState> = ArduinoBluetooth.connectionState
+    val liveHardwareHumidity: StateFlow<Int?> = ArduinoBluetooth.liveHumidity
+
+    private val _actuatorMessage = MutableStateFlow<String?>(null)
+    val actuatorMessage: StateFlow<String?> = _actuatorMessage.asStateFlow()
 
     private val _selectedFilter = MutableStateFlow(FilterStatus.TODOS)
     val selectedFilter: StateFlow<FilterStatus> = _selectedFilter.asStateFlow()
@@ -60,7 +69,6 @@ class SensorViewModel(
     private val _isSimulating = MutableStateFlow(false)
     val isSimulating: StateFlow<Boolean> = _isSimulating.asStateFlow()
 
-    // Filtered sensors
     val filteredSensors: StateFlow<List<GardenSensor>> = combine(
         sensors,
         selectedFilter,
@@ -75,12 +83,13 @@ class SensorViewModel(
                 FilterStatus.EXCESO -> sensor.status == MoistureStatus.EXCESO
             }
             val matchesZone = zone == null || sensor.zone == zone
-            val matchesQuery = query.isBlank() || sensor.name.contains(query, ignoreCase = true) || sensor.zone.label.contains(query, ignoreCase = true)
+            val matchesQuery = query.isBlank() ||
+                    sensor.name.contains(query, ignoreCase = true) ||
+                    sensor.zone.label.contains(query, ignoreCase = true)
             matchesFilter && matchesZone && matchesQuery
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Summary statistics
     val uiSummary: StateFlow<UiSummaryState> = combine(
         sensors,
         alerts
@@ -103,15 +112,47 @@ class SensorViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiSummaryState())
 
     init {
-        // Auto simulation loop to make sensors feel dynamic
-        startAutoSimulation()
+        ArduinoBluetooth.connect()
+        observeRealHardwareData()
+        observeConnectionContingency()
     }
 
-    private fun startAutoSimulation() {
+    private fun observeRealHardwareData() {
         viewModelScope.launch {
-            while (true) {
-                delay(12000) // update readings every 12 seconds
-                repository.simulateSensorReadingUpdate()
+            ArduinoBluetooth.liveHumidity.collect { humidity ->
+                if (humidity != null) {
+                    repository.updateRealArduinoHumidity(humidity)
+
+                    val arduinoSensor = sensors.value.find { it.id == SensorRepository.ARDUINO_SENSOR_ID }
+                    if (arduinoSensor != null && arduinoSensor.isAutoIrrigationEnabled) {
+                        if (humidity < arduinoSensor.minMoistureThreshold && !arduinoSensor.isIrrigatingNow) {
+                            toggleIrrigation(arduinoSensor.id)
+                        } else if (humidity >= arduinoSensor.maxMoistureThreshold && arduinoSensor.isIrrigatingNow) {
+                            toggleIrrigation(arduinoSensor.id)
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+
+    private fun observeConnectionContingency() {
+        viewModelScope.launch {
+            ArduinoBluetooth.connectionState.collect { state ->
+                when (state) {
+                    BleConnectionState.DISCONNECTED,
+                    BleConnectionState.RECONNECTING -> {
+                        repository.stopArduinoIrrigationByContingency()
+                        _actuatorMessage.value = "Sin conexión con Arduino. Reconectando automáticamente..."
+                    }
+                    BleConnectionState.CONNECTED -> {
+                        _actuatorMessage.value = "Conectado a Arduino UNO R4"
+                    }
+                    BleConnectionState.CONNECTING -> {
+                        _actuatorMessage.value = "Conectando a Arduino UNO R4..."
+                    }
+                }
             }
         }
     }
@@ -133,7 +174,11 @@ class SensorViewModel(
     }
 
     fun toggleIrrigation(sensorId: String) {
-        repository.toggleIrrigation(sensorId)
+        repository.toggleIrrigation(sensorId) { success ->
+            if (!success && sensorId == SensorRepository.ARDUINO_SENSOR_ID) {
+                _actuatorMessage.value = "No se pudo enviar instrucción al actuador. Verifica conexión."
+            }
+        }
     }
 
     fun toggleAutoIrrigation(sensorId: String, enabled: Boolean) {
@@ -172,17 +217,17 @@ class SensorViewModel(
     fun refreshReadingsNow(context: Context? = null) {
         viewModelScope.launch {
             _isSimulating.value = true
-            repository.simulateSensorReadingUpdate()
+            if (ArduinoBluetooth.connectionState.value == BleConnectionState.CONNECTED) {
+                ArduinoBluetooth.readHumiditySensor()
+            } else {
+                ArduinoBluetooth.connect()
+            }
             delay(500)
             _isSimulating.value = false
             context?.let { checkAllSensorsForLowHumidity(it) }
         }
     }
 
-    /**
-     * Evalúa la humedad de un sensor individual y dispara una notificación del sistema
-     * si cae por debajo del umbral crítico (por defecto < 20%).
-     */
     fun checkAndNotifyCriticalHumidity(
         context: Context,
         sensor: GardenSensor,
@@ -197,10 +242,6 @@ class SensorViewModel(
         }
     }
 
-    /**
-     * Revisa todos los sensores activos y envía una notificación del sistema por cada uno
-     * cuya humedad esté por debajo del umbral crítico (por defecto < 20%).
-     */
     fun checkAllSensorsForLowHumidity(
         context: Context,
         criticalThreshold: Int = 20

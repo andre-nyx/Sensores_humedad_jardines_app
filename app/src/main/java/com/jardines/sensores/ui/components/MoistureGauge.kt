@@ -45,6 +45,7 @@ fun MoistureGauge(
         MoistureStatus.SECO -> StatusSecoColor
         MoistureStatus.OPTIMO -> StatusOptimoColor
         MoistureStatus.EXCESO -> StatusExcesoColor
+        MoistureStatus.SIN_DATOS -> MaterialTheme.colorScheme.outline
     }
 
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
@@ -100,6 +101,7 @@ fun MoistureGauge(
                     MoistureStatus.SECO -> "🌵 SECO"
                     MoistureStatus.OPTIMO -> "🌱 ÓPTIMO"
                     MoistureStatus.EXCESO -> "💧 EXCESO"
+                    MoistureStatus.SIN_DATOS -> "SIN LECTURAS"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,

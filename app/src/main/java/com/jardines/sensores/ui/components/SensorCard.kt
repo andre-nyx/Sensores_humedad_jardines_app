@@ -60,12 +60,14 @@ fun SensorCard(
         MoistureStatus.SECO -> StatusSecoColor
         MoistureStatus.OPTIMO -> StatusOptimoColor
         MoistureStatus.EXCESO -> StatusExcesoColor
+        MoistureStatus.SIN_DATOS -> MaterialTheme.colorScheme.outline
     }
 
     val statusBgColor = when (sensor.status) {
         MoistureStatus.SECO -> Color(0xFFFBE9E7)
         MoistureStatus.OPTIMO -> Color(0xFFE8F5E9)
         MoistureStatus.EXCESO -> Color(0xFFE1F5FE)
+        MoistureStatus.SIN_DATOS -> MaterialTheme.colorScheme.surfaceVariant
     }
 
     Card(
@@ -95,6 +97,15 @@ fun SensorCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Text(
+                        text = when (sensor.dataSource) {
+                            "REAL" -> "Lectura real del dispositivo"
+                            "WAITING" -> "Esperando lectura del Arduino"
+                            else -> "Datos de demostración (simulados)"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (sensor.dataSource == "REAL") GreenPrimary else MaterialTheme.colorScheme.tertiary
+                    )
                 }
 
                 // Status Tag
@@ -109,6 +120,7 @@ fun SensorCard(
                             MoistureStatus.SECO -> "Baja Humedad"
                             MoistureStatus.OPTIMO -> "Óptimo"
                             MoistureStatus.EXCESO -> "Exceso"
+                            MoistureStatus.SIN_DATOS -> "Sin lecturas"
                         },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
