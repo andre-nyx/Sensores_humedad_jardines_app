@@ -56,6 +56,7 @@ import com.jardines.sensores.ui.theme.GreenPrimary
 import com.jardines.sensores.ui.theme.SensoresDeHumedadTheme
 import com.jardines.sensores.utils.ArduinoBluetooth
 import com.jardines.sensores.utils.NotificationHelper
+import com.jardines.sensores.sync.SyncScheduler
 import com.jardines.sensores.viewmodel.SensorViewModel
 
 sealed class BottomNavItem(val route: String, val title: String, val icon: ImageVector) {
@@ -91,6 +92,7 @@ class MainActivity : ComponentActivity() {
                             onLoginSuccess = {
                                 isLoggedIn = true
                                 ArduinoBluetooth.connect()
+                                SyncScheduler.enqueue(this@MainActivity)
                             }
                         )
                     } else {
@@ -114,6 +116,7 @@ class MainActivity : ComponentActivity() {
         ArduinoBluetooth.setLowPowerMode(false)
         if (FirebaseAuth.getInstance().currentUser != null) {
             ArduinoBluetooth.connect()
+            SyncScheduler.enqueue(this)
         }
     }
 

@@ -1,7 +1,8 @@
 package com.jardines.sensores.viewmodel
 
 import android.content.Context
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
+import android.app.Application
 import androidx.lifecycle.viewModelScope
 import com.jardines.sensores.data.SensorRepository
 import com.jardines.sensores.model.ConnectionType
@@ -39,9 +40,9 @@ data class UiSummaryState(
     val unreadAlertsCount: Int = 0
 )
 
-class SensorViewModel(
-    private val repository: SensorRepository = SensorRepository()
-) : ViewModel() {
+class SensorViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository = SensorRepository(application)
 
     val sensors: StateFlow<List<GardenSensor>> = repository.sensors
     val alerts: StateFlow<List<SensorAlert>> = repository.alerts
@@ -134,12 +135,6 @@ class SensorViewModel(
             }
         }
 
-        viewModelScope.launch {
-            while (true) {
-                delay(12000)
-                repository.simulateSensorReadingUpdate()
-            }
-        }
     }
 
     private fun observeConnectionContingency() {
@@ -227,7 +222,6 @@ class SensorViewModel(
             } else {
                 ArduinoBluetooth.connect()
             }
-            repository.simulateSensorReadingUpdate()
             delay(500)
             _isSimulating.value = false
             context?.let { checkAllSensorsForLowHumidity(it) }
